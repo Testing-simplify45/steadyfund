@@ -3,10 +3,12 @@ import { Problem } from "./engine.js";
 import * as Fund from "./fund.js";
 import * as Fy from "./fyers.js";
 import * as A from "./auth.js";
+import * as News from "./news.js";
 
 const json = (x, status = 200, headers = {}) => new Response(JSON.stringify(x), { status, headers: { "Content-Type": "application/json", "Cache-Control": "no-store", ...headers } });
 const go = (to, headers = {}) => new Response(null, { status: 302, headers: { Location: to, "Cache-Control": "no-store", "Referrer-Policy": "no-referrer", ...headers } });
 const num = x => { const v = typeof x === "number" ? x : parseFloat(String(x ?? "").replace(/[,\s]/g, "")); if (!Number.isFinite(v)) throw new Problem("Something in that form is missing or not a number."); return v; };
+const EVENING = "*/10 11-17 * * *"; // company filings often arrive after the market closes
 const COOKIE = "__Host-steady";
 const cookie = (v, age) => ({ "Set-Cookie": `${COOKIE}=${v}; Path=/; Max-Age=${age}; Secure; HttpOnly; SameSite=Lax` });
 const newSession = async (env, D) => cookie(await A.sign(env, "session", `${Date.now() + 7 * 864e5}~${D.auth.ver}`), 7 * 86400);
@@ -60,7 +62,7 @@ async function api(req, env, url) {
   if (!inside) return json({ error: "Please sign in." }, 401);
 
   const redirect = url.origin + "/fyers/callback";
-  if (["fund", "fyers/keys", "fyers/connect", "fyers/disconnect", "state", "stocks", "picks"].includes(path) === false && !D.fund) throw new Problem("Create your fund first.");
+  if (["fund", "fyers/keys", "fyers/connect", "fyers/disconnect", "state", "symbols", "prices", "picks"].includes(path) === false && !D.fund) throw new Problem("Create your fund first.");
   switch (route) {
     case "GET state":
       if (D.fund && Fund.isStale(D) && Fund.fyStatus(D) === "connected") { await Fund.tick(env, D); D = await Fund.load(db); }
@@ -76,23 +78,27 @@ async function api(req, env, url) {
       if (!D.fy?.app) throw new Problem("Add your Fyers App ID and Secret ID first.");
       return json({ url: Fy.loginUrl(D.fy.app, redirect, await A.sign(env, "fyers" + D.auth.ver, String(Date.now()))) });
     case "POST fyers/disconnect": if (D.fy) { delete D.fy.token; await Fund.put(db, "fy", D.fy).run(); } return json({ ok: 1 });
-    case "GET stocks": {
-      const s = q("q").trim().toLowerCase(), page = Math.max(0, parseInt(q("page")) || 0);
-      const hit = Object.entries(Fund.STOCKS).filter(([k, [n, i]]) => !s || n.toLowerCase().includes(s) || Fund.short(k).toLowerCase().includes(s) || i.toLowerCase().includes(s)).map(x => x[0]);
-      if (s) hit.sort((x, y) => Fund.short(y).toLowerCase().startsWith(s) - Fund.short(x).toLowerCase().startsWith(s));
-      const show = hit.slice(page * 20, page * 20 + 20); let note = "", m = {};
+    case "GET symbols": { // Fyers' own daily list of everything on NSE, passed straight to the browser, which does the searching
+      const r = await fetch(Fy.SYMBOLS); if (!r.ok) throw new Problem("Could not get the full stock list from Fyers.");
+      return new Response(r.body, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "private, max-age=21600" } });
+    }
+    case "GET picks": return json({ picks: D.picks.map(k => ({ symbol: k, name: Fund.nameIn(D)(k) })) });
+    case "GET prices": {
+      const show = [...new Set(q("s").split(","))].filter(x => Fund.SYMBOL.test(x)).slice(0, 20); let note = "", m = {};
       if (show.length && Fund.fyStatus(D) === "connected") {
         const key = show.join(), c = cache.get(key);
         if (c && Date.now() - c.at < 18000) m = c.m;
         else try { m = await Fund.browseQuotes(env, D, show); if (cache.size > 40) cache.clear(); cache.set(key, { at: Date.now(), m }); } catch (e) { if (!(e instanceof Problem)) throw e; note = e.message; m = c?.m || {}; }
       }
-      return json({ total: hit.length, note, picks: D.picks.map(k => ({ symbol: k, name: Fund.nameOf(k) })), rows: show.map(k => { const [lp, prev] = m[k] || D.quotes.m[k] || []; return { symbol: k, code: Fund.short(k), name: Fund.nameOf(k), industry: Fund.STOCKS[k][1], price: lp || null, pct: lp && prev ? Math.round((lp / prev - 1) * 1e4) / 100 : null }; }) });
+      return json({ note, prices: Object.fromEntries(show.map(k => { const [lp, prev] = m[k] || D.quotes.m[k] || []; return [k, { price: lp || null, pct: lp && prev ? Math.round((lp / prev - 1) * 1e4) / 100 : null }]; })) });
     }
     case "POST picks":
       if (b.on) {
-        if (!Object.hasOwn(Fund.STOCKS, b.symbol)) throw new Problem("That stock is not in the Nifty 500.");
-        if (D.picks.length >= 45) throw new Problem("You can pick up to 45 stocks.");
-        await db.batch([db.prepare("INSERT OR IGNORE INTO picks(symbol) VALUES(?)").bind(b.symbol), db.prepare("UPDATE kv SET v=json_set(v,'$.ms',0) WHERE k='quotes'")]);
+        const s = String(b.symbol || ""), name = String(b.name || "").trim().slice(0, 80) || Fund.short(s), kind = ["S", "E", "N"].includes(b.kind) ? b.kind : "S";
+        if (!Fund.SYMBOL.test(s)) throw new Problem("That is not an NSE stock or ETF.");
+        if (D.picks.length >= 45 && !D.picks.includes(s)) throw new Problem("You can pick up to 45 stocks.");
+        if (Fund.fyStatus(D) === "connected" && !(await Fund.browseQuotes(env, D, [s]))[s]) throw new Problem(`Fyers has no price for ${name}, so it can't be added.`);
+        await db.batch([db.prepare("INSERT OR IGNORE INTO picks(symbol) VALUES(?)").bind(s), db.prepare("INSERT OR REPLACE INTO names(symbol,name,kind) VALUES(?,?,?)").bind(s, name, kind), db.prepare("UPDATE kv SET v=json_set(v,'$.ms',0) WHERE k='quotes'")]);
       } else await db.prepare("DELETE FROM picks WHERE symbol=?").bind(String(b.symbol)).run();
       return json({ ok: 1 });
     case "POST plan": return json(Fund.plan(D, planArgs(b)));
@@ -100,12 +106,19 @@ async function api(req, env, url) {
     case "POST buy": return json(await Fund.buy(env, D, Object.fromEntries(Object.entries(b.orders || {}).map(([k, v]) => [k, num(v)])), b.reason));
     case "GET sell": if (!D.book.pos[q("symbol")]) throw new Problem("You do not own this stock."); return json(Fund.saleQuote(D, q("symbol"), num(q("qty"))));
     case "POST sell": return json(await Fund.sell(env, D, String(b.symbol), num(b.qty), b.reason));
+    case "POST fd": return json(await Fund.fdOpen(env, D, num(b.amount), num(b.days), num(b.rate)));
+    case "POST fd/close": return json(await Fund.fdClose(env, D, num(b.id)));
+    case "GET events": {
+      const asked = q("s").split(",").filter(x => Fund.SYMBOL.test(x)).slice(0, 5), mine = asked.length ? asked : [...new Set([...Object.keys(D.book.pos), ...D.picks])];
+      const names = { ...Object.fromEntries(mine.map(s => [s, Fund.nameIn(D)(s)])) }; if (asked.length === 1 && q("n")) names[asked[0]] = q("n").slice(0, 80);
+      const feeds = await News.poll(env, D, 3); return json(await News.forStocks(env, names, feeds));
+    }
     case "POST stay": await Fund.stay(env, D, b.reason); return json({ ok: 1 });
     case "POST pause": await Fund.pause(env, D, !!b.on, b.reason); return json({ ok: 1 });
     case "POST settings": await Fund.saveSettings(env, D, num(b.daily), num(b.pct)); return json({ ok: 1 });
     case "GET chart": return json(await Fund.chart(env, D, q("period") || "daily"));
     case "GET performance": return json(await Fund.perf(env, D));
-    case "GET history": return json(await Fund.history(env, q("kind"), Math.min(2000, Math.max(1, parseInt(q("limit")) || 100))));
+    case "GET history": return json(await Fund.history(env, D, q("kind"), Math.min(2000, Math.max(1, parseInt(q("limit")) || 100))));
   }
   return json({ error: "Not found" }, 404);
 }
@@ -134,6 +147,7 @@ export default {
   },
   async scheduled(event, env) {
     await Fund.prepareDb(env.DB); const D = await Fund.load(env.DB);
-    if (Fund.isStale(D)) await Fund.tick(env, D);
+    if (event.cron !== EVENING && Fund.isStale(D)) await Fund.tick(env, D);
+    if (D.fund) await News.poll(env, D, 1);
   },
 };

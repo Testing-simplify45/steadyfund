@@ -9,7 +9,7 @@
   "assets": { "directory": "./public", "binding": "ASSETS" },
   // Cloudflare creates this database by itself on the first deploy
   "d1_databases": [{ "binding": "DB", "database_name": "steadyfund" }],
-  // every minute, 8:30 AM to 4:29 PM Indian time, Monday to Friday
-  "triggers": { "crons": ["* 3-10 * * MON-FRI"] },
+  // prices: every minute, 8:30 AM to 4:29 PM Indian time, Monday to Friday. Company filings: every 10 minutes until 11:20 PM
+  "triggers": { "crons": ["* 3-10 * * MON-FRI", "*/10 11-17 * * *"] },
   "observability": { "enabled": true }
 }

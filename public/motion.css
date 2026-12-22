@@ -1,0 +1,16 @@
+/* Motion follows taste/motion-choreography.md and tokens/motion.json from plugin87/ux-ui-agent-skills (MIT):
+   short, transform and opacity only, ease-out in, ease-in out, one signature movement (the menu highlight). */
+:root{--fast:100ms;--base:200ms;--mod:300ms;--out:cubic-bezier(0,0,.2,1);--in:cubic-bezier(.4,0,1,1);--move:cubic-bezier(.4,0,.2,1)}
+.btn,.seg button,.chips button,.side a,.pick button,.card a{transition:background-color var(--base) var(--out),color var(--base) var(--out),border-color var(--base) var(--out),opacity var(--base) var(--out),transform var(--fast) var(--out)}
+.in,textarea,select,.pill,tbody tr td,.stock{transition:background-color var(--base) var(--out),border-color var(--base) var(--out),color var(--base) var(--out)}
+.btn:active:not(:disabled),.chips button:active,.seg button:active{transform:scale(.97)}
+tbody tr:hover td{background:#f8fafb}tbody tr.over:hover td{background:var(--rbg)}.stock:hover{border-color:#b9cdd8}
+@keyframes rise{from{opacity:0;transform:translateY(10px)}}@keyframes fade{from{opacity:0}}@keyframes pop{from{opacity:0;transform:scale(.96)}}@keyframes leave{to{opacity:0}}@keyframes pulse{50%{opacity:.45}}
+.enter{animation:rise var(--mod) var(--out)}.soft{animation:fade var(--base) var(--out)}
+#modal:not(:empty){animation:fade var(--base) var(--out)}#modal .dlg{animation:pop var(--mod) var(--out)}#modal.leaving{animation:leave 140ms var(--in) forwards;pointer-events:none}
+#toast:not(:empty){animation:fade var(--base) var(--out)}
+.wait{display:inline-block;width:62px;height:12px;border-radius:6px;background:var(--line);animation:pulse 1.4s linear infinite}
+.side nav{position:relative}.side nav a{position:relative;z-index:1}.side nav a.on{background:transparent}
+.glide{position:absolute;left:0;top:0;z-index:0;border-radius:12px;background:var(--tint);transition:transform var(--mod) var(--move)}
+@media(max-width:980px){.glide{display:none}.side nav a.on{background:var(--tint)}}
+@media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-property:opacity,color,background-color,border-color!important}.btn:active:not(:disabled),.chips button:active,.seg button:active{transform:none}}

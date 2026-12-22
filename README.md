@@ -15,8 +15,14 @@ It runs on Cloudflare's free plan, with a D1 database that Cloudflare creates on
 - Forgot password: use the link on the sign-in page, with your setup code.
 - If you change `SETUP_CODE`, sign in again through "Forgot your password?" and enter your Fyers keys again. Your fund stays safe.
 - Charges use Fyers' equity delivery rates checked in December 2026 (`src/engine.js`).
-- The Nifty 500 list is in `src/nifty500.js`. Replace it when the index changes.
+- Stocks and ETFs come from Fyers' own daily NSE list. `public/stocks.json` is the built-in list used if that cannot load. The Nifty 500 tab uses the index list of 2026.
+- ETFs: gold, silver, debt and overseas ETFs have no STT. Share-based ETFs pay 0.001% on selling.
+- Motion follows the guidance in github.com/plugin87/ux-ui-agent-skills (MIT).
 - Dividends are not counted.
+- Sale money and FDs closed early are "being processed" and become ready on the next market day.
+- FDs use simple daily interest. The suggested rates are SBI's public rates of December 2026 (`fdRate` in `src/engine.js`).
+- Company updates come from NSE's public RSS feeds, collected every 10 minutes and kept for 60 days.
+- Gold and silver ETFs together can take up to 20% of the money put in.
 - Never put passwords, the setup code or Fyers keys in this repository.
 
 ## Tests

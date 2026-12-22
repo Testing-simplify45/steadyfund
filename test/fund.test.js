@@ -39,7 +39,7 @@ test("split found after days away, and on the live morning", async () => {
 });
 test("selling returns cash, demat charge once a day", async () => {
   const e = await start(); await buy(e, { [A]: 1000 }); M.live[A] = 110; await sell(e, A, 400); let b = (await D(e)).book;
-  eq([b.pos[A], b.realised], [[600, 60000], 4000]); near(b.cash, 1e6 - 100000 - ch + 44000 - E.charges("SELL", 44000));
+  eq([b.pos[A], b.realised], [[600, 60000], 4000]); near(b.cash, 1e6 - 100000 - ch); near(E.dueTotal(b), 44000 - E.charges("SELL", 44000)); let t = await st(e); near(t.value, t.cash + t.due + t.in_stocks); near(t.profit, t.unrealised + t.realised + t.fd_interest - t.charges); eq([t.realised, t.unrealised], [4000, 6000]);
   await sell(e, A, 600); eq((await D(e)).book.pos, {}); near(rows(e, "SELECT charges FROM ledger ORDER BY id DESC LIMIT 1")[0].charges, E.charges("SELL", 66000, false)); await fails(sell(e, A, 1), /own/);
 });
 test("pause blocks buying only", async () => {
@@ -64,7 +64,7 @@ test("CAGR unlocks after a year; charts; long absence", async () => {
   const e = await start({ daily: 0 }); M.close[A] = d => 100 * (1 + E.daysBetween("2026-12-22", d) / 365); await buy(e, { [A]: 1000 }); await go(e, "2028-02-01T10:00", 6);
   const p = await Fund.perf(e, await D(e)); assert(p.cagr[0].fund > 8 && p.cagr[0].fund < 12 && p.cagr[1].fund === undefined); eq((await D(e)).sync.busy, undefined);
   for (const k of ["daily", "weekly", "yearly", "since"]) assert((await Fund.chart(e, await D(e), k)).points.length > 0, k);
-  assert((await Fund.history(e, "all", 5)).rows.length === 2);
+  assert((await Fund.history(e, await D(e), "all", 5)).rows.length === 2);
 });
 test("45 stocks after a break stays inside Cloudflare and Fyers limits", async () => {
   const pk = Object.keys(Fund.STOCKS).slice(0, 45), e = await start({ picks: pk }); await buy(e, Object.fromEntries(pk.map(s => [s, 100]))); at("2027-01-05T10:00"); const { login } = await import("./helpers.js"); await login(e);
@@ -78,4 +78,30 @@ test("expired login: last prices stay, trading stops", async () => {
 test("background job records the day with nobody watching", async () => {
   const e = await start(); const w = (await import("../src/worker.js")).default; for (let i = 1; i < 6; i++) { at(`2026-12-22T11:0${i}`); await w.scheduled({}, e); } eq(rows(e, "SELECT * FROM intraday").length, 6);
   at("2026-12-22T15:46"); await w.scheduled({}, e); eq(rows(e, "SELECT * FROM days").length, 1);
+});
+test("a gold ETF outside the Nifty 500 can be bought, with the same 10% limit and no STT", async () => {
+  const G = "NSE:GOLDBEES-EQ", e = await start(); e.DB.raw.exec(`INSERT INTO picks VALUES('${G}'); INSERT INTO names VALUES('${G}','Gold BeES','N')`); await tick(e);
+  const p = await plan(e, { amount: 3e5 }); eq(p.rows.find(r => r.symbol === G).name, "Gold BeES"); await buy(e, { [G]: 1000 }); await fails(buy(e, { [G]: 1 }), /limits/);
+  near(rows(e, "SELECT charges FROM ledger ORDER BY id DESC LIMIT 1")[0].charges, E.charges("BUY", 1e5, true, "N")); await e.DB.prepare("DELETE FROM picks").run(); eq((await st(e)).holdings[0].name, "Gold BeES");
+});
+test("sale money is processed for one market day, over a weekend and holiday too", async () => {
+  const e = await start({ daily: 0 }); await go(e, "2026-12-24T10:00"); await buy(e, { [A]: 1000 }); const c0 = (await D(e)).book.cash; const x = await sell(e, A, 1000); const net = x.amount - x.charges;
+  await tick(e, 3); eq((await D(e)).book.cash, c0); const nav = (await st(e)).nav; await go(e, "2026-12-27T11:00"); near((await st(e)).due, net); await go(e, "2026-12-28T08:00"); near((await st(e)).due, net);
+  await go(e, "2026-12-28T09:16"); const s = await st(e); eq(s.due, 0); near(s.cash, c0 + net); near(s.nav, nav); assert(rows(e, "SELECT * FROM ledger WHERE type='SETTLE' AND date='2026-12-28'").length === 1);
+});
+test("FD earns daily, matures into cash, breaking early costs interest and takes a day", async () => {
+  const e = await start({ daily: 0 }); await fails(Fund.fdOpen(e, await D(e), 2e6, 30, 3), /more than/); await fails(Fund.fdOpen(e, await D(e), 5000, 3, 3), /7 to 365/);
+  await Fund.fdOpen(e, await D(e), 365000, 30, 3); await Fund.fdOpen(e, await D(e), 100000, 90, 4.9); let s = await st(e); eq([s.cash, s.in_fds, s.profit], [535000, 465000, 0]);
+  await go(e, "2026-12-29T10:00"); s = await st(e); near(s.fd_interest, 30 * 7 + 100000 * .049 * 7 / 365); near(s.profit, s.fd_interest); assert(s.nav > 100);
+  await go(e, "2027-01-22T10:00", 2); s = await st(e); eq(s.fds.length, 1); near(s.cash, 535000 + 365000 + 900);
+  const f = s.fds[0]; await Fund.fdClose(e, await D(e), f.id); s = await st(e); near(s.due, 100000 + 100000 * .0255 * 31 / 365); near(s.cash, 900900); near(s.profit, s.fd_interest); await go(e, "2027-01-25T09:20"); s = await st(e); eq(s.due, 0); near(s.value, s.cash);
+});
+test("gold and silver together stop at 20%, and the rest is shared with other stocks", async () => {
+  const G = ["GOLDBEES", "SILVERBEES", "GOLDIETF"].map(x => `NSE:${x}-EQ`), e = await start({ daily: 0 }); for (const g of G) e.DB.raw.exec(`INSERT INTO picks VALUES('${g}'); INSERT INTO names VALUES('${g}','${g}','N')`); await tick(e);
+  const p = await plan(e, { amount: 5e5, topup: true }), m = p.rows.filter(r => r.metal); eq(m.length, 3); assert(m.reduce((t, r) => t + r.cost, 0) <= 2e5 && p.rows.filter(r => !r.metal).every(r => r.cost > 99000)); eq([p.metal_cap, p.block], [2e5, null]);
+  assert.match((await plan(e, { amount: 1e6, mode: "uneven", weights: Object.fromEntries(G.map(g => [g, 8])) })).block, /20% limit/);
+  await buy(e, { [G[0]]: 1000, [G[1]]: 1000, [G[2]]: 1000 }, "x"); eq(Object.keys((await D(e)).book.pos).length, 2); await fails(buy(e, { [G[2]]: 5 }), /limits/);
+});
+test("a fund saved by the older version still opens", async () => {
+  const e = await start(); await buy(e, { [A]: 10 }); e.DB.raw.exec("UPDATE kv SET v=json_remove(v,'$.due','$.fds','$.fd_int') WHERE k='book'"); await tick(e); const s = await st(e); eq([s.due, s.in_fds, s.fds.length], [0, 0, 0]); await sell(e, A, 5); assert((await st(e)).due > 0);
 });

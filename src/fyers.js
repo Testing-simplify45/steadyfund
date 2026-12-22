@@ -1,6 +1,7 @@
-// Fyers, read only. The four addresses below (login, login check, prices, past prices) are the only ones used.
+// Fyers, read only. The addresses below (login, login check, prices, past prices, symbol list) are the only ones used.
 import { Problem, clock, dayOf, addDays } from "./engine.js";
 const AUTH = "https://api-t1.fyers.in/api/v3", DATA = "https://api-t1.fyers.in/data";
+export const SYMBOLS = "https://public.fyers.in/sym_details/NSE_CM.csv";
 export class Expired extends Problem {}
 
 export const loginUrl = (app, redirect, state) => `${AUTH}/generate-authcode?` + new URLSearchParams({ client_id: app, redirect_uri: redirect, response_type: "code", state });

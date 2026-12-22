@@ -1,9 +1,11 @@
 // Steadyfund money rules. Pure arithmetic: nothing here talks to Fyers or the database.
-export const CAP = 0.10; // most money that can go into one stock, as a share of total money put in
+export const CAP = 0.10;       // most money that can go into one stock, as a share of total money put in
+export const METAL_CAP = 0.20; // most money that can go into gold and silver together
 export const NIFTY = "NSE:NIFTY50-INDEX";
 export class Problem extends Error {}
 export const r2 = x => Math.round((x + Number.EPSILON * Math.sign(x)) * 100) / 100;
-const inr = x => "₹" + Math.round(x).toLocaleString("en-IN");
+export const inr = x => "₹" + Math.round(x).toLocaleString("en-IN");
+export const inr2 = x => "₹" + x.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
 // ---- dates, always Indian time
 const IST = 19800000;
@@ -27,29 +29,52 @@ export function quarterStarts(after) {
 }
 
 // ---- charges: Fyers equity delivery on NSE, checked Dec 2026
-export function charges(side, value, dp = true) {
+// kind: S = share, E = share-based ETF, N = gold, silver, debt or overseas ETF (no STT)
+const STT = { S: [0.001, 0.001], E: [0, 0.00001], N: [0, 0] };
+export function charges(side, value, dp = true, kind = "S") {
   if (value <= 0) return 0;
   const brokerage = Math.min(20, value * 0.003), exch = value * 0.000030699, sebi = value * 0.000001;
-  let t = brokerage + exch + sebi + 0.18 * (brokerage + exch + sebi) + value * 0.001; // last part is STT
+  let t = brokerage + exch + sebi + 0.18 * (brokerage + exch + sebi) + value * (STT[kind] || STT.S)[side === "BUY" ? 0 : 1]; // last part is STT
   if (side === "BUY") t += value * 0.00015;   // stamp duty
   else if (dp) t += 12.5 * 1.18;              // demat charge, once per stock per day
   return r2(t);
 }
 
-// ---- the book: what the fund owns right now. pos = { symbol: [shares, money invested] }
-export const newBook = () => ({ cash: 0, put_in: 0, units: 0, realised: 0, charges: 0, pos: {} });
+// ---- the book: what the fund owns right now
+// pos = { symbol: [shares, money invested] }, due = sale money being processed, fds = open fixed deposits, fd_int = FD interest received
+export const newBook = () => ({ cash: 0, put_in: 0, units: 0, realised: 0, charges: 0, pos: {}, due: [], fds: [], fd_int: 0 });
+const addDue = (b, d, a) => { const x = b.due.find(x => x.d === d); x ? x.a = r2(x.a + a) : b.due.push({ d, a: r2(a) }); };
+export const dueTotal = b => r2(b.due.reduce((t, x) => t + x.a, 0));
+/** Money from anything sold before market day d becomes ready to invest. */
+export function settle(b, d) { let t = 0; for (const x of b.due) if (x.d < d) t += x.a; b.due = b.due.filter(x => x.d >= d); b.cash = r2(b.cash + t); return r2(t); }
+
+// ---- fixed deposits: simple interest for every calendar day
+export const fdRate = days => days < 7 ? 0 : days < 46 ? 3.05 : 4.9; // SBI's public rates in Dec 2026, used as the suggestion
+export const fdInterest = (f, d) => f.amount * f.rate / 100 * Math.max(0, daysBetween(f.start, d < f.end ? d : f.end)) / 365;
+export const fdTotal = (b, d) => b.fds.reduce((t, f) => t + f.amount + fdInterest(f, d), 0);
+/** Breaking early pays the rate for the days it really ran, less 0.5% (1% above 5 lakh). Under 7 days earns nothing. */
+export function fdBreak(f, d) {
+  const days = Math.max(0, daysBetween(f.start, d)), rate = Math.max(0, Math.min(f.rate, fdRate(days)) - (f.amount > 500000 ? 1 : 0.5));
+  const interest = days < 7 ? 0 : r2(f.amount * rate / 100 * days / 365); return { days, rate: days < 7 ? 0 : r2(rate), interest, total: r2(f.amount + interest) };
+}
+export function openFd(b, id, amount, days, rate, d) { const f = { id, amount, rate, start: d, end: addDays(d, days) }; b.cash = r2(b.cash - amount); b.fds.push(f); return f; }
+export function breakFd(b, id, d) { const f = b.fds.find(f => f.id === id), x = fdBreak(f, d); b.fds = b.fds.filter(y => y !== f); b.fd_int = r2(b.fd_int + x.interest); addDue(b, d, x.total); return { f, ...x }; }
+export function matureFds(b, d) {
+  const done = b.fds.filter(f => f.end <= d); b.fds = b.fds.filter(f => f.end > d);
+  return done.map(f => { const i = r2(fdInterest(f, f.end)); b.cash = r2(b.cash + f.amount + i); b.fd_int = r2(b.fd_int + i); return { date: d, type: "FD_END", amount: r2(f.amount + i), reason: `FD of ${inr(f.amount)} matured with ${inr2(i)} interest` }; });
+}
 export function addMoney(b, amount, nav) { b.cash = r2(b.cash + amount); b.put_in = r2(b.put_in + amount); b.units += amount / nav; }
 export function applyBuy(b, s, q, amount, ch) {
   const p = b.pos[s] || (b.pos[s] = [0, 0]);
   p[0] += q; p[1] = r2(p[1] + amount); b.cash = r2(b.cash - amount - ch); b.charges = r2(b.charges + ch);
 }
-export function applySell(b, s, q, amount, ch) {
+export function applySell(b, s, q, amount, ch, d) {
   const p = b.pos[s], cost = p[1] * q / p[0];
-  p[0] -= q; p[1] = r2(p[1] - cost); b.cash = r2(b.cash + amount - ch); b.charges = r2(b.charges + ch); b.realised = r2(b.realised + amount - cost);
+  p[0] -= q; p[1] = r2(p[1] - cost); addDue(b, d, amount - ch); b.charges = r2(b.charges + ch); b.realised = r2(b.realised + amount - cost);
   if (p[0] < 1e-6) delete b.pos[s];
 }
 export const invested = (b, s) => (b.pos[s] || [0, 0])[1];
-export function valueOf(b, price) { let v = b.cash; for (const s in b.pos) v += b.pos[s][0] * (price(s) || b.pos[s][1] / b.pos[s][0]); return v; }
+export function valueOf(b, price, d) { let v = b.cash + dueTotal(b) + fdTotal(b, d); for (const s in b.pos) v += b.pos[s][0] * (price(s) || b.pos[s][1] / b.pos[s][0]); return v; }
 
 /** If an old closing price was restated by more than 3%, the stock had a split or bonus. */
 export function adjustSplit(b, closes, s, seen) {
@@ -58,7 +83,7 @@ export function adjustSplit(b, closes, s, seen) {
   closes[s] = seen;
   const p = b.pos[s]; if (!p) return null;
   const was = p[0], exact = was * old / seen, whole = Math.floor(exact + 0.02), cash = r2(Math.max(0, exact - whole) * seen);
-  p[0] = whole; b.cash = r2(b.cash + cash);
+  p[0] = whole; b.cash = r2(b.cash + cash); b.realised = r2(b.realised + cash);
   return { type: "ADJUST", symbol: s, qty: whole, price: seen, amount: cash, reason: `Split or bonus: ${was} shares became ${whole}` };
 }
 
@@ -80,18 +105,24 @@ export function checkPlan(daily, pct) {
   if (!(pct >= 0 && pct <= 100)) throw new Problem("The quarterly increase must be between 0% and 100%.");
 }
 
-export function makePlan({ book: b, picks, price, name, amount, mode, weights = {}, topup }) {
+export function makePlan({ book: b, picks, price, name, kind = () => "S", metal = () => false, amount, mode, weights = {}, topup }) {
   const cap = r2(b.put_in * CAP); amount = Math.max(0, r2(amount));
-  const rows = picks.map(s => ({ symbol: s, name: name(s), price: price(s) || null, invested: r2(invested(b, s)), room: r2(cap - invested(b, s)), target: 0, shares: 0, status: "ok", over: 0 }));
+  const metalCap = r2(b.put_in * METAL_CAP), metalIn = r2(Object.keys(b.pos).filter(metal).reduce((t, s) => t + b.pos[s][1], 0)), metalRoom = Math.max(0, r2(metalCap - metalIn));
+  const rows = picks.map(s => ({ symbol: s, name: name(s), kind: kind(s), price: price(s) || null, invested: r2(invested(b, s)), metal: metal(s), room: r2(metal(s) ? Math.min(cap - invested(b, s), metalCap - metalIn) : cap - invested(b, s)), target: 0, shares: 0, status: "ok", over: 0 }));
   const can = rows.filter(r => r.price && r.room >= r.price);
   if (mode === "even") {
-    let active = [...can], left = amount;
-    while (active.length) {
-      const each = left / active.length, full = active.filter(r => r.room <= each);
-      if (!full.length) { active.forEach(r => r.target = each); break; }
-      full.forEach(r => { r.target = r.room; left -= r.room; });
-      active = active.filter(r => !full.includes(r));
-    }
+    const share = (list, left) => { // even shares, moving on whatever a full stock cannot take
+      let active = [...list]; list.forEach(r => r.target = 0);
+      while (active.length) {
+        const each = left / active.length, full = active.filter(r => r.room <= each);
+        if (!full.length) { active.forEach(r => r.target = each); break; }
+        full.forEach(r => { r.target = r.room; left -= r.room; });
+        active = active.filter(r => !full.includes(r));
+      }
+    };
+    share(can, amount);
+    const m = can.filter(r => r.metal);
+    if (m.reduce((t, r) => t + r.target, 0) > metalRoom) { share(m, metalRoom); share(can.filter(r => !r.metal), amount - m.reduce((t, r) => t + r.target, 0)); }
   } else rows.forEach(r => r.target = amount * Math.max(0, +weights[r.symbol] || 0) / 100);
   for (const r of rows) {
     r.pct = amount ? Math.round(r.target / amount * 1e4) / 100 : 0;
@@ -100,7 +131,9 @@ export function makePlan({ book: b, picks, price, name, amount, mode, weights = 
     if (!can.includes(r)) r.status = "limit";
     if (r.shares * r.price > r.room + 0.01) { r.over = r2(r.shares * r.price - r.room); r.status = "over"; }
   }
-  const cost = (r, q = r.shares) => q * r.price + charges("BUY", q * r.price);
+  const metalPlan = () => rows.reduce((t, r) => t + (r.metal ? r.shares * (r.price || 0) : 0), 0);
+  const metalOver = metalPlan() > metalRoom + 0.01;
+  const cost = (r, q = r.shares) => q * r.price + charges("BUY", q * r.price, true, r.kind);
   let spent = rows.reduce((a, r) => a + (r.shares ? cost(r) : 0), 0);
   while (spent > amount + 0.005) { // leave enough for charges
     const have = rows.filter(r => r.shares); if (!have.length) break;
@@ -110,34 +143,35 @@ export function makePlan({ book: b, picks, price, name, amount, mode, weights = 
   }
   if (topup) for (let i = 0; i < 1500; i++) {
     let best = null;
-    for (const r of can) if ((r.shares + 1) * r.price <= r.room && spent - (r.shares ? cost(r) : 0) + cost(r, r.shares + 1) <= amount
+    for (const r of can) if ((r.shares + 1) * r.price <= r.room && (!r.metal || metalPlan() + r.price <= metalRoom) && spent - (r.shares ? cost(r) : 0) + cost(r, r.shares + 1) <= amount
       && (!best || r.invested + r.shares * r.price < best.invested + best.shares * best.price)) best = r;
     if (!best) break;
     spent -= best.shares ? cost(best) : 0; best.shares++; spent += cost(best);
   }
   let used = 0, ch = 0, pct = 0;
   for (const r of rows) {
-    r.cost = r2(r.shares * (r.price || 0)); r.charges = charges("BUY", r.cost); used += r.cost; ch += r.charges; pct += r.pct;
+    r.cost = r2(r.shares * (r.price || 0)); r.charges = charges("BUY", r.cost, true, r.kind); used += r.cost; ch += r.charges; pct += r.pct;
     if (r.status === "ok" && !r.shares && r.target > 0) r.status = "small";
   }
   used = r2(used); ch = r2(ch); pct = Math.round(pct * 100) / 100;
   const over = rows.filter(r => r.status === "over").length;
   const block = !rows.length ? "Pick your stocks first." : amount > b.cash + 0.005 ? "That is more than the cash you have."
     : pct > 100.05 ? `Your split adds up to ${pct}%. Keep it at 100% or less.` : over ? `${over} stock${over > 1 ? "s" : ""} over the 10% limit. Fix to approve.`
+    : metalOver ? "Gold and silver together are over the 20% limit. Fix to approve."
     : !used ? "This plan does not buy any shares yet." : null;
-  return { rows, cap, put_in: b.put_in, cash: b.cash, amount, used, charges: ch, left: r2(b.cash - used - ch), total_pct: pct, block };
+  return { rows, cap, metal_cap: metalCap, metal_in: metalIn, put_in: b.put_in, cash: b.cash, amount, used, charges: ch, left: r2(b.cash - used - ch), total_pct: pct, block };
 }
 
 /** Works out what can really be bought at the latest prices, inside the cash and the 10% limit. */
-export function fillBuys(b, want, price, name, reason) {
-  const entries = [], notes = [], cap = b.put_in * CAP;
+export function fillBuys(b, want, price, name, reason, kind = () => "S", metal = () => false) {
+  const entries = [], notes = [], cap = b.put_in * CAP, mcap = b.put_in * METAL_CAP;
   for (const [s, asked] of Object.entries(want)) {
-    const px = price(s), room = cap - invested(b, s);
+    const px = price(s), own = cap - invested(b, s), room = !metal(s) ? own : Math.min(own, mcap - Object.keys(b.pos).filter(metal).reduce((t, x) => t + b.pos[x][1], 0));
     let q = Math.min(asked, Math.max(0, Math.floor((room + 0.01) / px)));
-    while (q && q * px + charges("BUY", q * px) > b.cash + 0.005) q--;
+    while (q && q * px + charges("BUY", q * px, true, kind(s)) > b.cash + 0.005) q--;
     if (q < asked) notes.push(`${name(s)}: bought ${q} instead of ${asked}, because the price moved`);
     if (!q) continue;
-    const amount = r2(q * px), ch = charges("BUY", amount);
+    const amount = r2(q * px), ch = charges("BUY", amount, true, kind(s));
     applyBuy(b, s, q, amount, ch);
     entries.push({ type: "BUY", symbol: s, qty: q, price: px, amount, charges: ch, reason });
   }

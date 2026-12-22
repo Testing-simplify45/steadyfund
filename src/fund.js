@@ -2,12 +2,16 @@
 import * as E from "./engine.js";
 import * as F from "./fyers.js";
 import { lock, unlock } from "./auth.js";
+import { METAL } from "../public/symbols.js";
 import STOCKS from "./nifty500.js";
 const { Problem, NIFTY, r2, clock } = E;
 export { STOCKS };
 export class Conflict extends Problem {}
 export const short = s => s.split(":").pop().replace(/-[^-]*$/, "");
-export const nameOf = s => STOCKS[s]?.[0] || short(s);
+export const SYMBOL = /^NSE:[A-Z0-9&_-]{1,30}-(EQ|BE|RR|IV)$/;
+export const nameIn = D => s => D.names?.[s]?.[0] || STOCKS[s]?.[0] || short(s);
+const kindIn = D => s => D.names?.[s]?.[1] || "S";
+const metalIn = D => s => kindIn(D)(s) === "N" && METAL.test((short(s) + " " + nameIn(D)(s)).toUpperCase());
 
 const TABLES = [
   "CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT)",
@@ -18,6 +22,10 @@ const TABLES = [
   "CREATE TABLE IF NOT EXISTS days(date TEXT PRIMARY KEY, nav REAL, value REAL, nifty REAL)",
   "CREATE TABLE IF NOT EXISTS intraday(ts TEXT PRIMARY KEY, date TEXT, nav REAL, nifty REAL)",
   "CREATE TABLE IF NOT EXISTS picks(symbol TEXT PRIMARY KEY)",
+  "CREATE TABLE IF NOT EXISTS names(symbol TEXT PRIMARY KEY, name TEXT, kind TEXT)",
+  "CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY, kind TEXT, co TEXT, code TEXT, at TEXT, day TEXT, title TEXT, text TEXT, link TEXT)",
+  "CREATE INDEX IF NOT EXISTS events_co ON events(co, at DESC)",
+  "CREATE INDEX IF NOT EXISTS events_code ON events(code, at DESC)",
   "CREATE TABLE IF NOT EXISTS hist(symbol TEXT PRIMARY KEY, k TEXT, v TEXT)",
   "CREATE TABLE IF NOT EXISTS calls(k TEXT PRIMARY KEY, n INTEGER)",
   "CREATE TABLE IF NOT EXISTS fails(ts INTEGER, who TEXT)",
@@ -28,9 +36,11 @@ export async function prepareDb(db) { if (!ready.has(db)) { await db.batch(TABLE
 export const put = (db, k, v) => db.prepare("INSERT INTO kv(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v").bind(k, JSON.stringify(v));
 
 export async function load(db) {
-  const [kv, rev, picks] = await db.batch([db.prepare("SELECT k,v FROM kv"), db.prepare("SELECT COALESCE(MAX(rev),0) n FROM revs"), db.prepare("SELECT symbol FROM picks ORDER BY rowid")]);
+  const [kv, rev, picks, names] = await db.batch([db.prepare("SELECT k,v FROM kv"), db.prepare("SELECT COALESCE(MAX(rev),0) n FROM revs"), db.prepare("SELECT symbol FROM picks ORDER BY rowid"), db.prepare("SELECT * FROM names")]);
   const D = { rev: rev.results[0].n, picks: picks.results.map(p => p.symbol), quotes: { ts: null, ms: 0, m: {} }, closes: { m: {} }, sync: {} };
   for (const r of kv.results) D[r.k] = JSON.parse(r.v);
+  if (D.book) D.book = { ...E.newBook(), ...D.book };
+  D.names = Object.fromEntries(names.results.map(r => [r.symbol, [r.name, r.kind]]));
   return D;
 }
 
@@ -62,7 +72,10 @@ async function guarded(env, D, fn) {
 }
 
 export const priceIn = D => s => D.quotes.m[s]?.[0] || D.closes.m[s] || (D.book?.pos[s] ? D.book.pos[s][1] / D.book.pos[s][0] : null);
-const navNow = D => D.book.units ? E.valueOf(D.book, priceIn(D)) / D.book.units : 100;
+const liveDay = D => D.fund.mday && D.fund.mday > (D.fund.last?.date || "") ? D.fund.mday : null;
+const valDay = D => liveDay(D) || D.fund.last?.date || clock().date; // FD interest is counted up to the last market day
+const worth = D => E.valueOf(D.book, priceIn(D), valDay(D));
+const navNow = D => D.book.units ? worth(D) / D.book.units : 100;
 export const marketDay = D => D.fund?.mday === clock().date;
 export const marketOpen = D => { const c = clock(); return marketDay(D) && c.mins >= E.OPEN && c.mins < E.CLOSE; };
 
@@ -106,12 +119,14 @@ async function sync(env, D) {
   if (todo.length) {
     if (last && D.closes.date === last.date) for (const s in hist) { const e = E.adjustSplit(b, D.closes.m, s, hist[s][last.date]); if (e) entries.push({ ...e, date: todo[0] }); }
     for (const d of todo) {
+      const back = E.settle(b, d); if (back) entries.push({ date: d, type: "SETTLE", reason: `${E.inr2(back)} from sales is ready to invest` });
+      entries.push(...E.matureFds(b, d));
       if (d > f.start && (f.funded || "") < d) { entries.push(...E.dailyMoney(f, b, d, f.last?.nav || 100)); f.funded = d; }
       if (d === t) f.mday = t;
       if (!closing(d)) continue;
       const m = {};
       for (const s in b.pos) m[s] = hist[s]?.[d] || D.closes.m[s] || b.pos[s][1] / b.pos[s][0];
-      const v = E.valueOf(b, s => m[s]);
+      const v = E.valueOf(b, s => m[s], d);
       D.closes = { date: d, m }; f.prev = f.last || null; f.last = { date: d, nav: v / b.units, nifty: nifty[d] };
       days.push([d, f.last.nav, r2(v), nifty[d]]);
     }
@@ -157,14 +172,14 @@ export function isStale(D) {
 }
 
 /** A simulated trade needs an open market and prices that are seconds old. */
-async function readyToTrade(env, D, symbols) {
+async function readyToTrade(env, D, symbols, needOpen = true) {
   if (fyStatus(D) !== "connected") throw new Problem("Connect Fyers first.");
   const got = await refresh(env, D, symbols);
   if (!await sync(env, D)) throw new Problem("Still catching up on missed days. Try again in a minute.");
   await liveSplits(env, D);
-  if (!marketOpen(D)) throw new Problem("The market is closed. You can do this from 9:15 AM to 3:30 PM on a market day.");
+  if (needOpen && !marketOpen(D)) throw new Problem("The market is closed. You can do this from 9:15 AM to 3:30 PM on a market day.");
   const t = clock().date;
-  for (const s of symbols) if (!got[s] || (got[s][2] && got[s][2] !== t)) throw new Problem(`No live price for ${nameOf(s)} right now. Try again.`);
+  for (const s of symbols) if (!got[s] || (got[s][2] && got[s][2] !== t)) throw new Problem(`No live price for ${nameIn(D)(s)} right now. Try again.`);
 }
 const reasonOf = r => { r = String(r || "").trim().slice(0, 300); if (!r) throw new Problem("Write a short reason for this decision."); return r; };
 
@@ -185,7 +200,7 @@ export async function buy(env, D, orders, reason) {
   if (!Object.keys(want).length) throw new Problem("This plan has no shares to buy.");
   if (D.fund.paused) throw new Problem("The fund is paused. Resume it to buy.");
   await readyToTrade(env, D, Object.keys(want));
-  const { entries, notes } = E.fillBuys(D.book, want, priceIn(D), nameOf, reason);
+  const { entries, notes } = E.fillBuys(D.book, want, priceIn(D), nameIn(D), reason, kindIn(D), metalIn(D));
   if (!entries.length) throw new Problem("Prices moved and nothing could be bought within your limits. Check the plan again.");
   D.fund.traded = true;
   await commit(env.DB, D, entries, [env.DB.prepare("DELETE FROM kv WHERE k='plan'")]);
@@ -193,7 +208,7 @@ export async function buy(env, D, orders, reason) {
 }
 export function saleQuote(D, s, q) {
   const price = priceIn(D)(s), amount = r2(q * price), dp = !(D.fund.sold?.date === clock().date && D.fund.sold.m.includes(s));
-  return { price, amount, charges: E.charges("SELL", amount, dp) };
+  return { price, amount, charges: E.charges("SELL", amount, dp, kindIn(D)(s)) };
 }
 export async function sell(env, D, s, q, reason) {
   reason = reasonOf(reason);
@@ -203,7 +218,7 @@ export async function sell(env, D, s, q, reason) {
   if (!Number.isInteger(q) || q < 1 || q > have) throw new Problem(`Enter a number from 1 to ${have}.`);
   const x = saleQuote(D, s, q), t = clock().date;
   if (x.amount - x.charges <= 0) throw new Problem("The charges are more than this sale would bring in.");
-  E.applySell(D.book, s, q, x.amount, x.charges);
+  E.applySell(D.book, s, q, x.amount, x.charges, t);
   D.fund.sold = { date: t, m: [...(D.fund.sold?.date === t ? D.fund.sold.m : []), s] };
   await commit(env.DB, D, [{ type: "SELL", symbol: s, qty: q, price: x.price, amount: x.amount, charges: x.charges, reason }]);
   return x;
@@ -227,13 +242,33 @@ export async function stay(env, D, reason) {
   D.fund.stay = t; await commit(env.DB, D, [{ type: "STAY", reason: String(reason || "").trim().slice(0, 300) }]);
 }
 export function plan(D, p) {
-  const x = E.makePlan({ ...p, book: D.book, picks: D.picks, price: priceIn(D), name: nameOf });
+  const x = E.makePlan({ ...p, book: D.book, picks: D.picks, price: priceIn(D), name: nameIn(D), kind: kindIn(D), metal: metalIn(D) });
   x.block ||= D.fund.paused ? "The fund is paused. Resume it to buy." : fyStatus(D) !== "connected" ? "Connect Fyers to approve." : !marketOpen(D) ? "Market is closed. Approve opens at 9:15 AM on the next market day." : null;
   return x;
 }
 
+// ---- fixed deposits
+export async function fdOpen(env, D, amount, days, rate) {
+  amount = r2(amount);
+  if (!(amount >= 1000)) throw new Problem("The smallest FD is ₹1,000.");
+  if (!Number.isInteger(days) || days < 7 || days > 365) throw new Problem("Choose 7 to 365 days.");
+  if (!(rate > 0 && rate <= 8)) throw new Problem("Enter a yearly rate above 0% and up to 8%.");
+  if (D.book.fds.length >= 20) throw new Problem("You can hold up to 20 FDs.");
+  await readyToTrade(env, D, [], false);
+  if (amount > D.book.cash) throw new Problem("That is more than the cash ready to use.");
+  const f = E.openFd(D.book, D.rev + 1, amount, days, rate, clock().date);
+  await commit(env.DB, D, [{ type: "FD_OPEN", amount, reason: `${days} days at ${rate}% a year` }]); return f;
+}
+export async function fdClose(env, D, id) {
+  if (!D.book.fds.some(f => f.id === id)) throw new Problem("That FD is already closed.");
+  await readyToTrade(env, D, [], false);
+  if (!D.book.fds.some(f => f.id === id)) throw new Problem("That FD has just matured. The money is in your cash.");
+  const x = E.breakFd(D.book, id, clock().date);
+  await commit(env.DB, D, [{ type: "FD_BREAK", amount: x.total, reason: `Closed after ${x.days} day${x.days === 1 ? "" : "s"} with ${E.inr2(x.interest)} interest` }]); return { total: x.total };
+}
+
 // ---- what the screens show
-const livePoint = D => D.fund.mday && D.fund.mday > (D.fund.last?.date || "") ? { d: D.fund.mday, nav: navNow(D), nifty: D.quotes.m[NIFTY]?.[0] ?? null } : null;
+const livePoint = D => liveDay(D) ? { d: D.fund.mday, nav: navNow(D), nifty: D.quotes.m[NIFTY]?.[0] ?? null } : null;
 async function points(env, D, from = "") {
   const rows = (await env.DB.prepare("SELECT date d,nav,nifty FROM days WHERE date>=? ORDER BY date").bind(from).all()).results, live = livePoint(D);
   if (!from || from <= D.fund.start) rows.unshift({ d: D.fund.start, nav: 100, nifty: D.fund.nifty_base || null });
@@ -257,20 +292,23 @@ export async function chart(env, D, period) {
 }
 export async function perf(env, D) {
   const b = D.book;
-  return { ...E.performance(await points(env, D), D.fund.start, clock().date), profit: r2(E.valueOf(b, priceIn(D)) - b.put_in), realised: b.realised, charges: b.charges };
+  return { ...E.performance(await points(env, D), D.fund.start, clock().date), profit: r2(worth(D) - b.put_in), realised: b.realised, charges: b.charges };
 }
-export async function history(env, kind, limit) {
-  const t = { buys: ["BUY"], sells: ["SELL"], money: ["START", "DAILY"], pauses: ["PAUSE", "RESUME"] }[kind];
+export async function history(env, D, kind, limit) {
+  const t = { buys: ["BUY"], sells: ["SELL"], money: ["START", "DAILY"], pauses: ["PAUSE", "RESUME"], fds: ["FD_OPEN", "FD_END", "FD_BREAK"] }[kind];
   const rows = (await env.DB.prepare(`SELECT * FROM ledger ${t ? `WHERE type IN (${t.map(x => `'${x}'`)})` : ""} ORDER BY date DESC, id DESC LIMIT ?`).bind(limit + 1).all()).results;
-  return { more: rows.length > limit, rows: rows.slice(0, limit).map(r => ({ ...r, name: r.symbol && nameOf(r.symbol) })) };
+  return { more: rows.length > limit, rows: rows.slice(0, limit).map(r => ({ ...r, name: r.symbol && nameIn(D)(r.symbol) })) };
 }
 export function state(D, redirect) {
   const c = clock(), s = { now: c.ts, fyers: fyStatus(D), has_keys: !!D.fy?.app, app_id: D.fy?.app || "", redirect, message: D.msg || "", name: D.auth?.name, fund: null };
   if (!D.fund) return { ...s, first_options: E.quarterStarts(c.date) };
-  const f = D.fund, b = D.book, px = priceIn(D), v = r2(E.valueOf(b, px)), nav = v / b.units, live = livePoint(D), prev = (live || !f.last ? f.last : f.prev)?.nav || 100;
-  const holdings = Object.entries(b.pos).map(([k, [q, cost]]) => { const p = px(k); return { symbol: k, name: nameOf(k), qty: q, avg: cost / q, price: p, invested: r2(cost), value: r2(q * p), profit: r2(q * p - cost), pct: r2((q * p / cost - 1) * 100) }; }).sort((x, y) => y.value - x.value);
+  const f = D.fund, b = D.book, px = priceIn(D), v = r2(worth(D)), day = valDay(D), nav = v / b.units, live = livePoint(D), prev = (live || !f.last ? f.last : f.prev)?.nav || 100;
+  const holdings = Object.entries(b.pos).map(([k, [q, cost]]) => { const p = px(k); return { symbol: k, name: nameIn(D)(k), qty: q, avg: cost / q, price: p, invested: r2(cost), value: r2(q * p), profit: r2(q * p - cost), pct: r2((q * p / cost - 1) * 100) }; }).sort((x, y) => y.value - x.value);
   s.fund = { name: f.name, start: f.start, value: v, put_in: b.put_in, cash: b.cash, nav: r2(nav), profit: r2(v - b.put_in), profit_pct: r2((v / b.put_in - 1) * 100), change: r2((nav - prev) * b.units), change_pct: r2((nav / prev - 1) * 100),
     change_label: (live?.d || f.last?.date || c.date) === c.date ? "Today's change" : "Change on last market day", holdings, prices_at: D.quotes.ts, market: marketOpen(D) ? "open" : "closed", paused: !!f.paused, pause: f.pause || null,
-    today_in: f.funded === c.date ? f.daily : 0, daily: f.daily, pct: f.pct, next_increase: f.next, picks: D.picks, traded: !!f.traded, plan: D.plan || null, stay: f.stay === c.date };
+    today_in: f.funded === c.date ? f.daily : 0, daily: f.daily, pct: f.pct, next_increase: f.next, picks: D.picks, traded: !!f.traded, plan: D.plan || null, stay: f.stay === c.date,
+    due: E.dueTotal(b), in_stocks: r2(holdings.reduce((t, h) => t + h.value, 0)), in_fds: r2(E.fdTotal(b, day)), unrealised: r2(holdings.reduce((t, h) => t + h.profit, 0)), realised: b.realised, charges: b.charges,
+    fd_interest: r2(b.fd_int + b.fds.reduce((t, x) => t + E.fdInterest(x, day), 0)),
+    fds: b.fds.map(x => ({ ...x, interest: r2(E.fdInterest(x, day)), at_end: r2(x.amount + E.fdInterest(x, x.end)), early: E.fdBreak(x, c.date) })).sort((x, y) => x.end < y.end ? -1 : 1) };
   return s;
 }
