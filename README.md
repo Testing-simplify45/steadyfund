@@ -26,4 +26,4 @@ It runs on Cloudflare's free plan, with a D1 database that Cloudflare creates on
 - Never put passwords, the setup code or Fyers keys in this repository.
 
 ## Tests
-`npm install`, then `npm test`
+`npm install`, then `npm test` 
