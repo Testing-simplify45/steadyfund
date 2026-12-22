@@ -1,0 +1,15 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "steadyfund",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-10-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "keep_vars": true,
+  "assets": { "directory": "./public", "binding": "ASSETS" },
+  // Cloudflare creates this database by itself on the first deploy
+  "d1_databases": [{ "binding": "DB", "database_name": "steadyfund" }],
+  // every minute, 8:30 AM to 4:29 PM Indian time, Monday to Friday
+  "triggers": { "crons": ["* 3-10 * * MON-FRI"] },
+  "observability": { "enabled": true }
+}
